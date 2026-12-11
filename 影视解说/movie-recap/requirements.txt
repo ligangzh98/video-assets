@@ -1,0 +1,4 @@
+# python3 -m pip install -r movie-recap/requirements.txt
+insightface>=0.7
+onnxruntime>=1.16
+opencv-python-headless>=4.8
