@@ -1,0 +1,669 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>坦克大战(真 3D · 明亮版)</title>
+<style>
+  body { margin:0; background:#222; overflow:hidden; }
+  canvas { display:block; }
+  /* 分数显示(屏幕坐标左上角) */
+  #score { position:fixed; left:10px; top:10px; color:#fff; font:20px sans-serif; }
+  /* 游戏结束提示覆盖层(半透明黑底,默认隐藏) */
+  #gameover { position:fixed; inset:0; background:rgba(0,0,0,0.6);
+    display:none; flex-direction:column; align-items:center; justify-content:center; color:#fff; }
+</style>
+</head>
+<body>
+<div id="score">分数: 0</div>
+<div id="gameover">
+  <div style="font:40px sans-serif">游戏结束</div>
+  <div style="font:24px sans-serif;margin-top:20px">按 R 重新开始</div>
+</div>
+<script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+<script>
+// ===== 常量 =====
+const PLAYER_SPEED = 0.04;         // 我方坦克速度(缓慢移动,更真实)
+const ENEMY_SPEED  = 0.02;         // 敌方坦克速度(缓慢移动)
+const BULLET_SPEED_PLAYER = 0.12; // 我方子弹速度(较慢,更真实)
+const BULLET_SPEED_ENEMY  = 0.06; // 敌方子弹速度(更慢)
+const WORLD = 48;                  // 场地边长(48x48,再大一倍)
+const TANK_SIZE = 1;               // 坦克尺寸(边长)
+const WALL_H = 0.8;               // 墙体高度(立体感)
+
+// ===== Three.js 初始化 =====
+const scene = new THREE.Scene();                       // 场景容器
+// 背景色:明亮天空色(增加可见度)
+scene.background = new THREE.Color(0x88889b);          // 背景色(明亮天空灰蓝)
+// 雾效:轻微雾(远端渐隐,不遮挡)
+scene.fog = new THREE.Fog(0x88889b, 40, 80);          // 雾(明亮色 + 远距离:40-80,48 地图)
+const camera = new THREE.PerspectiveCamera(50, 16/9, 0.1, 100); // 透视相机(俯视)
+camera.position.set(0, 30, 24);                        // 相机位置(上方俯视,48 地图更远)
+camera.lookAt(0, 0, 0);                                // 看向场地中心
+
+// ===== 灯光(明亮:高强度 + 亮色) =====
+// 半球光(环境光:天/地颜色混合,高强度)
+scene.add(new THREE.HemisphereLight(0xcccccc, 0x7a7a8a, 1.5)); // 半球光(明亮天/地色 + 强度 1.5)
+// 平行光 1(主光源:暖色 + 高强度 + 阴影投射)
+const dirLight1 = new THREE.DirectionalLight(0xffffee, 2.0);   // 平行光 1(明亮暖色 + 强度 2.0)
+dirLight1.position.set(20, 30, 20);                          // 光源位置 1(右上远,48 地图)
+dirLight1.castShadow = true;                               // 投射阴影(开启阴影)
+dirLight1.shadow.mapSize.width = 2048;                     // 阴影贴图宽度(2048:高分辨率)
+dirLight1.shadow.mapSize.height = 2048;                   // 阴影贴图高度(2048:高分辨率)
+dirLight1.shadow.camera.near = 0.5;                        // 阴影相机近距
+dirLight1.shadow.camera.far = 80;                          // 阴影相机远距(80:覆盖 48 地图)
+dirLight1.shadow.camera.left = -30;                        // 阴影相机左边界(-30,48 地图)
+dirLight1.shadow.camera.right = 30;                        // 阴影相机右边界(30,48 地图)
+dirLight1.shadow.camera.top = 30;                          // 阴影相机上边界(30,48 地图)
+dirLight1.shadow.camera.bottom = -30;                      // 阴影相机下边界(-30,48 地图)
+scene.add(dirLight1);                                      // 光源 1 加入场景
+// 平行光 2(补光:明亮冷色 + 中等强度)
+const dirLight2 = new THREE.DirectionalLight(0xaabbcc, 1.0); // 平行光 2(明亮冷色补光 + 强度 1.0)
+dirLight2.position.set(-20, 24, -20);                       // 光源位置 2(左下远,48 地图)
+scene.add(dirLight2);                                      // 光源 2 加入场景
+// 点光源(补光:明亮 + 中等强度)
+const pointLight = new THREE.PointLight(0x7777cc, 1.5, 60); // 点光源(明亮蓝补光 + 强度 1.5 + 距离 60,48 地图)
+pointLight.position.set(0, 12, 0);                         // 点光源位置(场地中心上方,高度 12,48 地图)
+scene.add(pointLight);                                    // 点光源加入场景
+
+// ===== 地面(明亮:亮色 + 简单纹理 + 地形位移 + 阴影接收) =====
+// 地面几何:平面矩形(放平 + 分段,用于地形位移)
+const groundGeo = new THREE.PlaneGeometry(WORLD, WORLD, 48, 48); // 平面尺寸 + 分段(48x48:用于地形)
+// 地面材质:MeshStandardMaterial(明亮:亮色地面)
+const groundMat = new THREE.MeshStandardMaterial({       // MeshStandardMaterial(地面)
+  color: 0x7a7a8a,                                      // 明亮地面颜色(灰蓝亮色)
+  roughness: 0.6,                                      // 粗糙度(0.6:中等)
+  metalness: 0.1,                                      // 金属度(0.1:轻微金属感)
+});
+const ground = new THREE.Mesh(groundGeo, groundMat);      // 地面网格
+ground.rotation.x = -Math.PI/2;                         // 平面放平(绕 x 旋转90°)
+ground.position.y = 0;                                  // 地面高度 = 0(贴地)
+ground.receiveShadow = true;                            // 接收阴影(开启阴影接收)
+scene.add(ground);                                      // 地面加入场景
+// 地形位移:用顶点位移增加起伏(模拟地形 bumps,幅度小)
+const posAttr = groundGeo.attributes.position;           // 位置属性(顶点位置数据)
+for (let i=0; i<posAttr.count; i++) {                    // 遍历每个顶点
+  const vx = posAttr.getX(i);                            // 顶点横向位置(x)
+  const vz = posAttr.getZ(i);                            // 顶点纵向位置(z)
+  // 地形位移:用 sin/cos 组合增加起伏(幅度 0.03:轻微)
+  const disp = Math.sin(vx * 0.3) * 0.03 + Math.cos(vz * 0.3) * 0.03; // 位移值(sin/cos 组合,幅度 0.03:轻微)
+  posAttr.setY(i, posAttr.getY(i) + disp);               // 更新顶点 y 位置(加上位移)
+}
+posAttr.needsUpdate = true;                              // 位置属性更新标记(开启更新)
+// 地面网格线(增加真实感,明亮色)
+const gridMat = new THREE.LineBasicMaterial({ color: 0x9a9aaa }); // 网格线材质(明亮灰蓝)
+for (let i = -WORLD/2; i <= WORLD/2; i += 1) {           // 遍历场地坐标(-6..6,步长 1)
+  // 横向线(沿 x 方向,z = i)
+  const lineGeoX = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(-WORLD/2, 0.01, i), new THREE.Vector3(WORLD/2, 0.01, i)
+  ]);
+  const lineX = new THREE.Line(lineGeoX, gridMat);
+  scene.add(lineX);                                      // 横向线加入场景
+  // 纵向线(沿 z 方向,x = i)
+  const lineGeoZ = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(i, 0.01, -WORLD/2), new THREE.Vector3(i, 0.01, WORLD/2)
+  ]);
+  const lineZ = new THREE.Line(lineGeoZ, gridMat);
+  scene.add(lineZ);                                      // 纵向线加入场景
+}
+
+// ===== 游戏状态 =====
+let gameOver = false;                                  // 游戏结束标志
+let score = 0;                                         // 分数计数
+
+// ===== 墙体(明亮:亮色 + MeshStandardMaterial + 阴影) =====
+const walls = [
+  { x:-16, z:-12, w:12,  h:8  }, // 墙体 1(48 地图,4 倍尺寸)
+  { x: 16, z: 16, w:12,  h:8  }, // 墙体 2(48 地图,4 倍尺寸)
+  { x: -8, z: -8, w:10,  h:8  }, // 墙体 3(48 地图,4 倍尺寸)
+  { x:-24, z: 20, w: 8,  h:6  }, // 墙体 4(48 地图,4 倍尺寸)
+  { x: 24, z:-12, w: 6,  h:10 }, // 墙体 5(48 地图,4 倍尺寸)
+];
+const wallMeshes = [];                                 // 墙体网格列表(用于碰撞)
+// 墙体材质:MeshStandardMaterial(明亮:亮色墙体)
+const wallMat = new THREE.MeshStandardMaterial({       // MeshStandardMaterial(墙体)
+  color: 0x9a9aaa,                                      // 明亮墙体颜色(亮灰)
+  roughness: 0.5,                                      // 粗糙度(0.5:中等)
+  metalness: 0.1,                                      // 金属度(0.1:轻微)
+});
+for (const w of walls) {                               // 遍历每个墙体
+  const m = new THREE.Mesh(
+    new THREE.BoxGeometry(w.w, WALL_H, w.h), wallMat
+  );
+  m.position.set(w.x, WALL_H/2, w.z);
+  m.castShadow = true;                                 // 投射阴影(开启)
+  m.receiveShadow = true;                              // 接收阴影(开启)
+  scene.add(m);                                       // 立方体加入场景
+  wallMeshes.push({ mesh:m, w });                     // 记录网格 + 矩形参数(用于碰撞)
+}
+
+// ===== 树木(明亮:亮色树干 + 亮色树冠) =====
+const trees = [];                                     // 树木列表(位置 + 树干 + 树冠)
+// 树干材质:MeshStandardMaterial(明亮:亮棕色)
+const trunkMat = new THREE.MeshStandardMaterial({     // MeshStandardMaterial(树干)
+  color: 0xaa8a6a,                                    // 明亮树干颜色(亮棕)
+  roughness: 0.6,                                     // 粗糙度(0.6:中等)
+  metalness: 0.0,                                     // 金属度(0.0:无金属感)
+});
+// 树冠材质:MeshStandardMaterial(明亮:亮绿色)
+const foliageMat = new THREE.MeshStandardMaterial({   // MeshStandardMaterial(树冠)
+  color: 0x6aaa6a,                                    // 明亮树冠颜色(亮绿)
+  roughness: 0.5,                                     // 粗糙度(0.5:中等)
+  metalness: 0.0,                                     // 金属度(0.0:无金属感)
+});
+const treePositions = [
+  { x:-20, z:-20 }, { x: 20, z: 20 }, { x:-12, z: 16 }, { x: 12, z:-16 },
+  { x: 0, z: 20 }, { x: 0, z:-20 }, { x:-16, z: 0 }, { x: 16, z: 0 },
+];
+for (const tp of treePositions) {                      // 遍历每个树木位置
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.18, 0.25, 1.8, 12), trunkMat
+  );
+  trunk.position.set(tp.x, 0.9, tp.z);
+  trunk.castShadow = true;                             // 投射阴影(开启)
+  trunk.receiveShadow = true;                         // 接收阴影(开启)
+  scene.add(trunk);                                   // 树干加入场景
+  const foliage = new THREE.Mesh(
+    new THREE.SphereGeometry(0.6, 12, 12), foliageMat
+  );
+  foliage.position.set(tp.x, 1.8, tp.z);
+  foliage.castShadow = true;                          // 投射阴影(开启)
+  foliage.receiveShadow = true;                       // 接收阴影(开启)
+  scene.add(foliage);                                 // 树冠加入场景
+  trees.push({ x:tp.x, z:tp.z, trunk, foliage });    // 记录树木(列表项)
+}
+
+// ===== 山石(明亮:亮色岩石) =====
+const rocks = [];                                     // 山石列表(位置 + 网格)
+// 山石材质:MeshStandardMaterial(明亮:亮灰色岩石)
+const rockMat = new THREE.MeshStandardMaterial({      // MeshStandardMaterial(山石)
+  color: 0x9a9aaa,                                    // 明亮山石颜色(亮灰)
+  roughness: 0.7,                                     // 粗糙度(0.7:较粗糙)
+  metalness: 0.05,                                   // 金属度(0.05:轻微金属感)
+});
+const rockPositions = [
+  { x:-16, z: 12 }, { x: 16, z:-12 }, { x: -8, z: 12 }, { x: 8, z:-12 },
+  { x: 20, z: 0 }, { x:-20, z: 0 }, { x: 0, z: 12 }, { x: 0, z:-12 },
+];
+for (const rp of rockPositions) {                     // 遍历每个山石位置
+  const rock = new THREE.Mesh(
+    new THREE.DodecahedronGeometry(0.5), rockMat
+  );
+  rock.position.set(rp.x, 0.25, rp.z);
+  rock.castShadow = true;                             // 投射阴影(开启)
+  rock.receiveShadow = true;                         // 接收阴影(开启)
+  scene.add(rock);                                   // 山石加入场景
+  rocks.push({ x:rp.x, z:rp.z, mesh:rock });         // 记录山石(列表项)
+}
+//  larger 山石( larger 半径 1.0)
+const largeRock = new THREE.Mesh(
+  new THREE.DodecahedronGeometry(1.0), rockMat
+);
+largeRock.position.set(0, 0.5, 0);
+largeRock.castShadow = true;                         // 投射阴影(开启)
+largeRock.receiveShadow = true;                      // 接收阴影(开启)
+scene.add(largeRock);                               //  larger 山石加入场景
+rocks.push({ x:0, z:0, mesh:largeRock });            // 记录 larger 山石(列表项)
+
+// ===== 灌木(明亮:亮色灌木) =====
+const bushes = [];                                   // 灌木列表(位置 + 网格)
+// 灌木材质:MeshStandardMaterial(明亮:亮绿色灌木)
+const bushMat = new THREE.MeshStandardMaterial({     // MeshStandardMaterial(灌木)
+  color: 0x5a9a5a,                                   // 明亮灌木颜色(亮绿)
+  roughness: 0.5,                                    // 粗糙度(0.5:中等)
+  metalness: 0.0,                                    // 金属度(0.0:无金属感)
+});
+const bushPositions = [
+  { x:-12, z:-12 }, { x: 12, z: 12 }, { x: -4, z: 8 }, { x: 4, z:-8 },
+  { x: 20, z:-4 }, { x:-20, z: 4 },
+];
+for (const bp of bushPositions) {                    // 遍历每个灌木位置
+  const bush = new THREE.Mesh(
+    new THREE.SphereGeometry(0.3, 8, 8), bushMat
+  );
+  bush.position.set(bp.x, 0.15, bp.z);
+  bush.castShadow = true;                            // 投射阴影(开启)
+  bush.receiveShadow = true;                         // 接收阴影(开启)
+  scene.add(bush);                                  // 灌木加入场景
+  bushes.push({ x:bp.x, z:bp.z, mesh:bush });       // 记录灌木(列表项)
+}
+
+// ===== 我方坦克(明亮:亮色多部件) =====
+const playerMesh = new THREE.Group();                // 我方坦克组(底盘 + 炮塔 + 炮管 + 履带 + 天线 + 舱口)
+// 底盘材质:MeshStandardMaterial(明亮:亮绿色)
+const chassisMat = new THREE.MeshStandardMaterial({  // MeshStandardMaterial(底盘)
+  color: 0x6aaa6a,                                   // 明亮底盘颜色(亮绿)
+  roughness: 0.4,                                    // 粗糙度(0.4:中等偏光滑)
+  metalness: 0.3,                                    // 金属度(0.3:金属感)
+});
+const chassis = new THREE.Mesh(
+  new THREE.BoxGeometry(TANK_SIZE, TANK_SIZE*0.55, TANK_SIZE), chassisMat
+);
+chassis.position.y = TANK_SIZE*0.275;               // 贴地高度 = 0.275(半高)
+playerMesh.add(chassis);                            // 底盘加入组
+// 炮塔材质:MeshStandardMaterial(明亮:亮深绿)
+const turretMat = new THREE.MeshStandardMaterial({  // MeshStandardMaterial(炮塔)
+  color: 0x5a9a5a,                                   // 明亮炮塔颜色(亮深绿)
+  roughness: 0.3,                                    // 粗糙度(0.3:较光滑)
+  metalness: 0.5,                                    // 金属度(0.5:较强金属感)
+});
+const turret = new THREE.Mesh(
+  new THREE.CylinderGeometry(TANK_SIZE*0.35, TANK_SIZE*0.35, TANK_SIZE*0.35, 24), turretMat
+);
+turret.position.y = TANK_SIZE*0.55 + TANK_SIZE*0.175; // 炮塔高度
+playerMesh.add(turret);                            // 炮塔加入组
+// 炮管材质:MeshStandardMaterial(明亮:亮灰金属)
+const barrelMat = new THREE.MeshStandardMaterial({  // MeshStandardMaterial(炮管)
+  color: 0x5a5a6a,                                   // 明亮炮管颜色(亮灰金属)
+  roughness: 0.25,                                   // 粗糙度(0.25:较光滑)
+  metalness: 0.6,                                    // 金属度(0.6:强金属感)
+});
+const barrel = new THREE.Mesh(
+  new THREE.BoxGeometry(1.4, 0.25, 0.25), barrelMat
+);
+barrel.position.set(0, TANK_SIZE*0.55 + TANK_SIZE*0.175, 0); // 炮管高度
+playerMesh.add(barrel);                            // 炮管加入组
+// 履带材质:MeshStandardMaterial(深色但可见)
+const treadMat = new THREE.MeshStandardMaterial({  // MeshStandardMaterial(履带)
+  color: 0x3a3a4a,                                   // 履带颜色(深色但可见)
+  roughness: 0.8,                                    // 粗糙度(0.8:较粗糙)
+  metalness: 0.0,                                    // 金属度(0.0:无金属感)
+});
+const treadL = new THREE.Mesh(
+  new THREE.BoxGeometry(TANK_SIZE*0.35, TANK_SIZE*0.25, TANK_SIZE*0.9), treadMat
+);
+treadL.position.set(-TANK_SIZE*0.35, TANK_SIZE*0.125, 0); // 左履带位置
+playerMesh.add(treadL);                            // 左履带加入组
+const treadR = new THREE.Mesh(
+  new THREE.BoxGeometry(TANK_SIZE*0.35, TANK_SIZE*0.25, TANK_SIZE*0.9), treadMat
+);
+treadR.position.set(TANK_SIZE*0.35, TANK_SIZE*0.125, 0); // 右履带位置
+playerMesh.add(treadR);                            // 右履带加入组
+// 天线材质:MeshStandardMaterial(明亮)
+const antennaMat = new THREE.MeshStandardMaterial({ // MeshStandardMaterial(天线)
+  color: 0x5a5a6a,                                   // 明亮天线颜色(亮灰)
+  roughness: 0.3,                                    // 粗糙度(0.3:较光滑)
+  metalness: 0.5,                                    // 金属度(0.5:金属感)
+});
+const antenna = new THREE.Mesh(
+  new THREE.BoxGeometry(0.1, 0.6, 0.1), antennaMat
+);
+antenna.position.set(0, TANK_SIZE*0.55 + TANK_SIZE*0.35 + 0.3, 0); // 天线位置
+playerMesh.add(antenna);                           // 天线加入组
+// 舱口材质:MeshStandardMaterial(明亮)
+const hatchMat = new THREE.MeshStandardMaterial({  // MeshStandardMaterial(舱口)
+  color: 0x5a8a5a,                                   // 明亮舱口颜色(亮绿)
+  roughness: 0.4,                                    // 粗糙度(0.4:中等)
+  metalness: 0.4,                                    // 金属度(0.4:金属感)
+});
+const hatch = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.15, 0.15, 0.1, 12), hatchMat
+);
+hatch.position.set(0, TANK_SIZE*0.55 + TANK_SIZE*0.35 + 0.05, 0); // 舱口位置
+playerMesh.add(hatch);                            // 舱口加入组
+// 阴影投射/接收(开启)
+playerMesh.traverse(obj => {                       // 遍历组内所有对象
+  if (obj.isMesh) {                                // 是否为网格
+    obj.castShadow = true;                         // 投射阴影(开启)
+    obj.receiveShadow = true;                      // 接收阴影(开启)
+  }
+});
+scene.add(playerMesh);                             // 整组加入场景
+playerMesh.position.set(0, 0, 0);                 // 我方坦克初始位置(中心)
+
+// ===== 敌方坦克(明亮:亮色多部件) =====
+const enemyMeshes = [];                            // 敌方模型列表(与 enemies 一一对应)
+// 敌方底盘材质:MeshStandardMaterial(明亮:亮红色)
+const enemyChassisMat = new THREE.MeshStandardMaterial({ // MeshStandardMaterial(敌方底盘)
+  color: 0xaa5a5a,                                  // 明亮底盘颜色(亮红)
+  roughness: 0.4,                                   // 粗糙度(0.4:中等偏光滑)
+  metalness: 0.3,                                   // 金属度(0.3:金属感)
+});
+// 敌方炮塔材质:MeshStandardMaterial(明亮:亮深红)
+const enemyTurretMat = new THREE.MeshStandardMaterial({ // MeshStandardMaterial(敌方炮塔)
+  color: 0x9a3a3a,                                  // 明亮炮塔颜色(亮深红)
+  roughness: 0.3,                                   // 粗糙度(0.3:较光滑)
+  metalness: 0.5,                                   // 金属度(0.5:较强金属感)
+});
+for (let i=0; i<2; i++) {                          // 遍历 2 辆敌方
+  const g = new THREE.Group();                      // 每组 = 底盘 + 炮塔 + 炮管 + 履带 + 天线 + 舱口
+  const b = new THREE.Mesh(
+    new THREE.BoxGeometry(TANK_SIZE, TANK_SIZE*0.55, TANK_SIZE), enemyChassisMat
+  );
+  b.position.y = TANK_SIZE*0.275;                  // 贴地高度 = 0.275(半高)
+  g.add(b);                                       // 底盘加入组
+  const t = new THREE.Mesh(
+    new THREE.CylinderGeometry(TANK_SIZE*0.35, TANK_SIZE*0.35, TANK_SIZE*0.35, 24), enemyTurretMat
+  );
+  t.position.y = TANK_SIZE*0.55 + TANK_SIZE*0.175; // 炮塔高度
+  g.add(t);                                       // 炮塔加入组
+  const tb = new THREE.Mesh(
+    new THREE.BoxGeometry(1.2, 0.2, 0.2), barrelMat
+  );
+  tb.position.set(0, TANK_SIZE*0.55 + TANK_SIZE*0.175, 0); // 炮管高度
+  g.add(tb);                                      // 炮管加入组
+  const tl = new THREE.Mesh(
+    new THREE.BoxGeometry(TANK_SIZE*0.35, TANK_SIZE*0.25, TANK_SIZE*0.9), treadMat
+  );
+  tl.position.set(-TANK_SIZE*0.35, TANK_SIZE*0.125, 0); // 左履带位置
+  g.add(tl);                                      // 左履带加入组
+  const tr = new THREE.Mesh(
+    new THREE.BoxGeometry(TANK_SIZE*0.35, TANK_SIZE*0.25, TANK_SIZE*0.9), treadMat
+  );
+  tr.position.set(TANK_SIZE*0.35, TANK_SIZE*0.125, 0); // 右履带位置
+  g.add(tr);                                      // 右履带加入组
+  const ant = new THREE.Mesh(
+    new THREE.BoxGeometry(0.1, 0.5, 0.1), antennaMat
+  );
+  ant.position.set(0, TANK_SIZE*0.55 + TANK_SIZE*0.35 + 0.25, 0); // 天线位置
+  g.add(ant);                                     // 天线加入组
+  const hatch = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.12, 0.12, 0.08, 10), hatchMat
+  );
+  hatch.position.set(0, TANK_SIZE*0.55 + TANK_SIZE*0.35 + 0.04, 0); // 舱口位置
+  g.add(hatch);                                  // 舱口加入组
+  g.traverse(obj => {                             // 遍历组内所有对象
+    if (obj.isMesh) {                             // 是否为网格
+      obj.castShadow = true;                      // 投射阴影(开启)
+      obj.receiveShadow = true;                   // 接收阴影(开启)
+    }
+  });
+  scene.add(g);                                  // 整组加入场景
+  // 敌方 1 初始位置(12,-12)
+  g.position.set(12, 0, -12);                      // 敌方 1 初始位置(48 地图,避开墙体)
+  if (i === 1) {                                 // 是否为敌方 2
+    g.position.set(-12, 0, 12);                    // 敌方 2 初始位置(48 地图,避开墙体)
+  }
+  enemyMeshes.push({ group:g, barrel:tb });     // 记录组 + 炮管(用于更新朝向)
+}
+
+// ===== 我方坦克状态 =====
+let player = { x:0, z:0, angle:0 };              // 世界坐标(x,z) + 炮管角度
+
+// ===== 敌方坦克状态(2 辆) =====
+let enemies = [];                                // 敌方列表(随 spawnEnemy 补充)
+
+// ===== 敌方重生(每被消灭后过几秒出现新 NPC) =====
+let enemySpawnTimer = 0;                         // 重生计时器(帧计数)
+let enemySpawnInterval = 300;                    // 重生间隔(约 5 秒@60fps)
+let enemySpawnIndex = 0;                         // 模型循环索引(复用已有模型)
+function spawnEnemy() {                          // 生成新敌方(复用已有模型)
+  // 复用已有模型(enemyMeshes 循环索引)
+  const mesh = enemyMeshes[enemySpawnIndex % enemyMeshes.length].group; // 复用模型组
+  // 随机位置(避开墙体,随机 x/z)
+  const ex = (Math.random() - 0.5) * WORLD * 0.8; // 随机横向位置(±24)
+  const ez = (Math.random() - 0.5) * WORLD * 0.8; // 随机纵向位置(±24)
+  const angle = Math.random() * 6.28;            // 随机朝向角度
+  // 加入场景 + 更新位置
+  scene.add(mesh);                               // 模型组加入场景
+  mesh.position.set(ex, 0, ez);                  // 模型位置跟随
+  // 加入敌方列表
+  enemies.push({ x:ex, z:ez, angle, mesh });     // 敌方状态加入列表
+  // 循环索引递增(下次复用下一个模型)
+  enemySpawnIndex++;                             // 索引递增(循环复用模型)
+}
+
+// ===== 重生检查(每帧检查计时器) =====
+function checkEnemySpawn() {                     // 每帧检查敌方重生
+  if (enemies.length < 2 && enemySpawnTimer > enemySpawnInterval) { // 敌方不足 2 且计时器超过间隔
+    spawnEnemy();                               // 生成新敌方
+    enemySpawnTimer = 0;                        // 重置计时器
+  }
+  enemySpawnTimer++;                            // 每帧递增计时器
+}
+
+// ===== 子弹列表 =====
+let bullets = [];                               // 子弹列表(世界 x/z + 速度 + 归属)
+
+// ===== 爆炸粒子列表 =====
+let explosions = [];                            // 爆炸粒子列表(位置 + 速度 + 颜色 + 网格 + 寿命)
+
+// ===== 输入 =====
+const keys = {};                                // 按键状态字典
+const mouseNdc = { x:0, y:0 };                  // 鼠标 NDC 坐标(-1..1)
+window.addEventListener('keydown', e => {       // 按下按键
+  keys[e.code] = true;                         // 记录按键
+  if (e.code === 'Space') e.preventDefault();   // 防止页面滚动
+  if (e.code === 'KeyR') resetGame();          // R 键 → 重新开始
+});
+window.addEventListener('keyup', e => {         // 释放按键
+  keys[e.code] = false;                        // 清除按键状态
+});
+document.addEventListener('mousemove', e => {   // 鼠标移动(用于瞄准)
+  mouseNdc.x = (e.clientX / window.innerWidth) * 2 - 1;   // 横向 NDC
+  mouseNdc.y = -(e.clientY / window.innerHeight) * 2 + 1; // 纵向 NDC
+});
+
+// ===== 射线投射瞄准 =====
+const raycaster = new THREE.Raycaster();         // 射线投射器
+
+// ===== 碰撞检测 =====
+function hitsWall(x, z) {                       // 检查坦克是否撞墙
+  const hw = TANK_SIZE/2;                       // 坦克半宽
+  const px0 = x - hw, px1 = x + hw;             // 坦克横向包围
+  const pz0 = z - hw, pz1 = z + hw;             // 坦克纵向包围
+  for (const w of walls) {                      // 遍历每个墙体矩形
+    const wx0 = w.x - w.w/2, wx1 = w.x + w.w/2; // 墙体横向包围
+    const wz0 = w.z - w.h/2, wz1 = w.z + w.h/2; // 墙体纵向包围
+    if (px0 < wx1 && px1 > wx0 && pz0 < wz1 && pz1 > wz0) return true; // 撞墙
+  }
+  return false;                                 // 未撞墙
+}
+function pointHitsRect(px, pz, rect) {          // 检查子弹点是否在矩形内
+  return px >= rect.x0 && px <= rect.x1 && pz >= rect.z0 && pz <= rect.z1; // 点在矩形内
+}
+function pointHitsTank(px, pz, tank) {          // 检查子弹点是否在坦克矩形内
+  const hw = TANK_SIZE/2;                       // 坦克半宽
+  return pointHitsRect(px, pz, { x0:tank.x-hw, x1:tank.x+hw, z0:tank.z-hw, z1:tank.z+hw });
+}
+
+// ===== 爆炸效果(明亮:亮色粒子 + 寿命衰减) =====
+function spawnExplosion(x, z, color) {          // 生成爆炸(位置 + 颜色)
+  const count = 20;                            // 粒子数量(20:更多)
+  // 爆炸粒子材质:MeshStandardMaterial(明亮:亮色 + emissive)
+  const expMat = new THREE.MeshStandardMaterial({ // MeshStandardMaterial(爆炸粒子)
+    color: color,                               // 爆炸颜色(传入)
+    roughness: 0.15,                           // 粗糙度(0.15:较光滑)
+    metalness: 0.0,                            // 金属度(0.0:无金属感)
+    emissive: color,                           // 自发光颜色(发光感)
+    emissiveIntensity: 0.8,                   // 自发光强度(0.8:较强发光)
+  });
+  for (let i=0; i<count; i++) {                // 遍历粒子(20 个)
+    const p = new THREE.Mesh(
+      new THREE.SphereGeometry(0.12), expMat
+    );
+    const ang = Math.random() * 6.28;           // 随机方向角
+    p.position.set(x + Math.cos(ang) * 0.2, TANK_SIZE * 0.5, z + Math.sin(ang) * 0.2); // 粒子位置
+    const speed = 0.12 + Math.random() * 0.12; // 粒子速度
+    const life = 40;                           // 粒子寿命(40 帧)
+    scene.add(p);                             // 粒子球体加入场景
+    explosions.push({ x:p.position.x, z:p.position.z, vx:Math.cos(ang)*speed, vz:Math.sin(ang)*speed, mesh:p, life });
+  }
+}
+
+// ===== 移动(带墙体阻挡) =====
+function moveTank(t, dx, dz) {                  // 移动坦克(横 + 纵,带墙体阻挡)
+  let nx = t.x + dx;                           // 横移动新位置
+  if (hitsWall(nx, t.z)) { /* 撞墙不动 */ } else { t.x = nx; } // 横移动更新
+  let nz = t.z + dz;                           // 纵移动新位置
+  if (hitsWall(t.x, nz)) { /* 撞墙不动 */ } else { t.z = nz; } // 纵移动更新
+  const half = WORLD/2;                        // 场地半宽(6)
+  t.x = Math.max(-half, Math.min(half, t.x));  // 限制 x
+  t.z = Math.max(-half, Math.min(half, t.z));  // 限制 z
+}
+
+// ===== 重置游戏 =====
+function resetGame() {                         // 重新开始(R 键触发)
+  gameOver = false;                            // 恢复游戏状态
+  document.getElementById('gameover').style.display = 'none'; // 隐藏结束提示
+  score = 0;                                  // 分数清零
+  player = { x:0, z:0, angle:0 };             // 我方复位到中心
+  playerMesh.position.set(player.x, 0, player.z); // 我方模型复位
+  enemySpawnTimer = 0;                        // 重置重生计时器
+  enemySpawnIndex = 0;                         // 重置重生索引
+  enemies = [];                               // 清空敌方列表(用 spawnEnemy 补充)
+  for (let i=0; i<2; i++) {                    // 生成 2 个初始敌方(复用模型)
+    spawnEnemy();                               // 生成新敌方
+  }
+  bullets = [];                               // 清空子弹列表
+  for (const p of explosions) {               // 遍历爆炸粒子
+    scene.remove(p.mesh);                     // 移除粒子球体
+  }
+  explosions = [];                            // 清空爆炸粒子列表
+}
+
+// ===== 爆炸粒子更新(移动 + 寿命衰减 + 清理) =====
+function updateExplosions() {                  // 每帧更新爆炸粒子
+  for (const p of explosions) {               // 遍历爆炸粒子
+    p.x += p.vx;                              // 横移动更新
+    p.z += p.vz;                              // 纵移动更新
+    p.mesh.position.set(p.x, p.mesh.position.y, p.z); // 粒子球体跟随
+    p.life--;                                 // 寿命衰减(每帧 -1)
+    p.mesh.scale.multiplyScalar(0.98);        // 粒子大小衰减(0.98 倍)
+  }
+  for (const p of explosions) {               // 遍历爆炸粒子(清理过期)
+    if (p.life <= 0) { scene.remove(p.mesh); } // 移除过期粒子球体
+  }
+  explosions = explosions.filter(p => p.life > 0); // 只留存活粒子
+}
+
+// ===== 主循环更新 =====
+function update() {                            // 每帧更新逻辑
+  if (gameOver) return;                        // 游戏结束时不再更新
+  checkEnemySpawn();                          // 每帧检查敌方重生(计时器递增)
+
+  // --- 我方移动(WASD) ---
+  let dx = 0, dz = 0;                         // 移动增量
+  if (keys['KeyW']) dz -= PLAYER_SPEED;       // 上(W:减小 z)
+  if (keys['KeyS']) dz += PLAYER_SPEED;       // 下(S:增大 z)
+  if (keys['KeyA']) dx -= PLAYER_SPEED;       // 左(A:减小 x)
+  if (keys['KeyD']) dx += PLAYER_SPEED;       // 右(D:增大 x)
+  moveTank(player, dx, dz);                   // 带墙体阻挡移动
+
+  // --- 炮管朝向鼠标(射线投射对准地面) ---
+  raycaster.setFromCamera(new THREE.Vector2(mouseNdc.x, mouseNdc.y), camera); // 射线对准相机
+  const hit = raycaster.intersectObject(ground); // 射线与地面相交
+  if (hit.length > 0) {                       // 命中地面
+    player.angle = Math.atan2(hit[0].point.z - player.z, hit[0].point.x - player.x); // 炮管角度
+  }
+  barrel.rotation.y = player.angle;           // 炮管对准朝鼠标方向
+
+  // --- 更新我方模型位置 ---
+  playerMesh.position.set(player.x, 0, player.z); // 我方模型跟随
+  // 履带旋转动画(每帧 0.05 弧度)
+  treadL.rotation.z += 0.05;                  // 左履带旋转动画
+  treadR.rotation.z += 0.05;                  // 右履带旋转动画
+
+  // --- 空格发射(连发) ---
+  if (keys['Space']) {                        // 按住空格(连发)
+    const bx = player.x + Math.cos(player.angle) * 0.7; // 炮管尖端 x
+    const bz = player.z + Math.sin(player.angle) * 0.7; // 炮管尖端 z
+    // 我方子弹(明亮黄色 + emissive)
+    const bm = new THREE.Mesh(
+      new THREE.SphereGeometry(0.1),
+      new THREE.MeshStandardMaterial({ color:0xffeb3b, roughness:0.25, metalness:0.2, emissive:0xffeb3b, emissiveIntensity:0.5 })
+    );
+    bm.position.set(bx, TANK_SIZE * 0.55, bz); // 球体高度
+    bm.castShadow = true;                     // 投射阴影
+    scene.add(bm);                           // 球体加入场景
+    bullets.push({ x:bx, z:bz, vx:Math.cos(player.angle)*BULLET_SPEED_PLAYER, vz:Math.sin(player.angle)*BULLET_SPEED_PLAYER, owner:'player', mesh:bm });
+  }
+
+  // --- 敌方移动 + 随机射击 ---
+  for (let i=0; i<enemies.length; i++) {       // 遍历存活敌方
+    const e = enemies[i];                     // 当前敌方
+    const dx = Math.cos(e.angle) * ENEMY_SPEED; // 横向增量
+    const dz = Math.sin(e.angle) * ENEMY_SPEED; // 纵向增量
+    if (hitsWall(e.x + dx, e.z + dz)) {       // 撞墙
+      e.angle = Math.random() * 6.28;         // 撞墙 → 随机换方向
+    } else {                                  // 未撞墙
+      e.x += dx;                              // 横移动更新
+      e.z += dz;                              // 纵移动更新
+    }
+    const half = WORLD/2;                     // 场地半宽
+    e.x = Math.max(-half, Math.min(half, e.x)); // 限制 x
+    e.z = Math.max(-half, Math.min(half, e.z)); // 限制 z
+    // 更新敌方模型位置(直接用 e.mesh 引用)
+    e.mesh.position.set(e.x, 0, e.z);         // 敌方模型跟随
+    // 敌方炮管绕 y 对准(索引 2:底盘+炮塔+炮管)
+    const barrelMesh = e.mesh.children[2];   // 组内炮管(索引 2)
+    barrelMesh.rotation.y = e.angle;          // 炮管对准朝方向
+    // 敌方履带旋转动画(每帧 0.03 弧度)
+    e.mesh.children[3].rotation.z += 0.03;   // 敌方左履带旋转
+    e.mesh.children[4].rotation.z += 0.03;   // 敌方右履带旋转
+    // 随机射击(3% 概率每帧)
+    if (Math.random() < 0.03) {               // 每帧约 3% 概率射击
+      const ang = Math.atan2(player.z - e.z, player.x - e.x) + (Math.random()-0.5)*0.6; // 朝玩家 + 随机偏移
+      const bx = e.x + Math.cos(ang) * 0.6;  // 炮管尖端 x
+      const bz = e.z + Math.sin(ang) * 0.6;  // 炮管尖端 z
+      // 敌方子弹(明亮红色 + emissive)
+      const em = new THREE.Mesh(
+        new THREE.SphereGeometry(0.1),
+        new THREE.MeshStandardMaterial({ color:0xff5722, roughness:0.25, metalness:0.2, emissive:0xff5722, emissiveIntensity:0.5 })
+      );
+      em.position.set(bx, TANK_SIZE * 0.55, bz); // 球体高度
+      em.castShadow = true;                   // 投射阴影
+      scene.add(em);                         // 球体加入场景
+      bullets.push({ x:bx, z:bz, vx:Math.cos(ang)*BULLET_SPEED_ENEMY, vz:Math.sin(ang)*BULLET_SPEED_ENEMY, owner:'enemy', mesh:em });
+    }
+  }
+
+  // --- 子弹移动 + 碰撞 ---
+  for (const b of bullets) {                  // 遍历子弹
+    b.x += b.vx;                             // 横移动更新
+    b.z += b.vz;                             // 纵移动更新
+    b.mesh.position.set(b.x, b.mesh.position.y, b.z); // 球体跟随
+    // 撞墙 → 删除
+    for (const w of wallMeshes) {            // 遍历每个墙体
+      const wx0 = w.w.x - w.w.w/2, wx1 = w.w.x + w.w.w/2; // 墙体横向包围
+      const wz0 = w.w.z - w.w.h/2, wz1 = w.w.z + w.w.h/2; // 墙体纵向包围
+      if (pointHitsRect(b.x, b.z, { x0:wx0, x1:wx1, z0:wz0, z1:wz1 })) { b.dead = true; break; } // 撞墙 → 标记死
+    }
+    // 撞目标(归属判定)
+    if (b.owner === 'player') {              // 我方子弹
+      for (let i=0; i<enemies.length; i++) { // 遍历存活敌方
+        if (pointHitsTank(b.x, b.z, enemies[i])) { // 子弹点是否在敌方矩形内
+          enemies[i].dead = true;            // 敌方销毁
+          score++;                          // 击中加分
+          scene.remove(enemies[i].mesh);    // 移除敌方模型
+          spawnExplosion(enemies[i].x, enemies[i].z, 0xff5722); // 生成爆炸(红色)
+        }
+      }
+    } else {                                 // 敌方子弹
+      if (pointHitsTank(b.x, b.z, player)) { // 子弹点是否在我方矩形内
+        gameOver = true;                    // 玩家死亡 → 游戏结束
+        spawnExplosion(player.x, player.z, 0x6aaa6a); // 生成爆炸(亮绿)
+        document.getElementById('gameover').style.display = 'flex'; // 显示结束提示
+      }
+    }
+  }
+  // 清理死子弹
+  for (const b of bullets) {                 // 遍历子弹
+    if (b.dead) { scene.remove(b.mesh); }   // 移除死子弹球体
+  }
+  bullets = bullets.filter(b => !b.dead);   // 只留存活子弹
+  enemies = enemies.filter(e => !e.dead);   // 只留存活敌方
+  updateExplosions();                        // 更新爆炸粒子
+}
+
+// ===== 分数显示 =====
+function updateScoreText() {                  // 每帧更新分数文本
+  document.getElementById('score').textContent = '分数: ' + score; // 更新分数文本
+}
+
+// ===== 渲染循环 =====
+const renderer = new THREE.WebGLRenderer({ antialias:true }); // WebGL 渲染器(带抗锯齿)
+renderer.shadowMap.enabled = true;            // 开启阴影
+renderer.shadowMap.type = THREE.PCFSoftShadowMap; // 阴影类型(PCF 软阴影)
+renderer.setSize(window.innerWidth, window.innerHeight); // 尺寸 = 屏幕尺寸
+document.body.appendChild(renderer.domElement); // 渲染器 DOM 加入页面
+renderer.outputColorSpace = THREE.SRGBColorSpace; // 输出色彩空间(sRGB)
+function loop() {                           // 主循环
+  update();                                 // 每帧更新逻辑
+  updateScoreText();                        // 每帧更新分数
+  renderer.render(scene, camera);           // 渲染场景
+  requestAnimationFrame(loop);              // 请求下一帧
+}
+loop();                                    // 启动循环
+</script>
+</body>
+</html>

@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>坦克大战</title>
+<style>
+  body { margin:0; background:#111; }
+  canvas { display:block; }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="600"></canvas>
+<script>
+// ===== 常量 =====
+const W = 800, H = 600;            // 画布尺寸
+const TANK_SIZE = 40;             // 坦克尺寸(边长)
+const PLAYER_SPEED = 3;           // 我方坦克速度
+const ENEMY_SPEED = 2;            // 敌方坦克速度
+const BULLET_SPEED_PLAYER = 6;   // 我方子弹速度
+const BULLET_SPEED_ENEMY = 4;    // 敌方子弹速度
+const BULLET_RADIUS = 3;         // 子弹半径
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// ===== 游戏状态 =====
+let gameOver = false;
+let score = 0;
+
+// 墙体列表(静态色块)
+const walls = [
+  {x:100, y:100, w:120, h:80},
+  {x:600, y:500, w:120, h:80},
+  {x:350, y:350, w:100, h:80},
+  {x:200, y:450, w:80,  h:60},
+  {x:550, y:100, w:60,  h:100},
+];
+
+// 我方坦克
+let player = { x:400, y:300, angle:0 };
+// 敌方坦克
+let enemies = [
+  { x:650, y:150, angle:Math.random()*6.28 },
+  { x:250, y:550, angle:Math.random()*6.28 },
+];
+// 子弹列表
+let bullets = [];
+
+// 按键状态
+const keys = {};
+// 鼠标位置
+let mouse = { x:400, y:300 };
+
+// ===== 输入 =====
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space') e.preventDefault(); // 防止页面滚动
+  if (e.code === 'KeyR') resetGame();          // R 重新开始
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+canvas.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = e.clientX - r.left;
+  mouse.y = e.clientY - r.top;
+});
+
+// ===== 碰撞检测 =====
+// 坦克矩形 vs 墙体矩形
+function tankHitsWall(x, y) {
+  const hw = TANK_SIZE/2;
+  const tx0 = x - hw, ty0 = y - hw, tx1 = x + hw, ty1 = y + hw;
+  for (const w of walls) {
+    const wx0 = w.x, wy0 = w.y, wx1 = w.x + w.w, wy1 = w.y + w.h;
+    if (tx0 < wx1 && tx1 > wx0 && ty0 < wy1 && ty1 > wy0) return true;
+  }
+  return false;
+}
+// 子弹点 vs 矩形
+function pointHitsRect(px, py, rect) {
+  return px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h;
+}
+
+// ===== 移动(带墙体阻挡) =====
+function moveTank(t, dx, dy) {
+  // 先尝试横移动
+  let nx = t.x + dx;
+  if (tankHitsWall(nx, t.y)) { /* 不动 */ } else { t.x = nx; }
+  let ny = t.y + dy;
+  if (tankHitsWall(t.x, ny)) { /* 不动 */ } else { t.y = ny; }
+  // 限制在画布内
+  t.x = Math.max(0, Math.min(W, t.x));
+  t.y = Math.max(0, Math.min(H, t.y));
+}
+
+// ===== 重置游戏 =====
+function resetGame() {
+  gameOver = false;
+  score = 0;
+  player = { x:400, y:300, angle:0 };
+  enemies = [
+    { x:650, y:150, angle:Math.random()*6.28 },
+    { x:250, y:550, angle:Math.random()*6.28 },
+  ];
+  bullets = [];
+}
+
+// ===== 主循环 =====
+function update() {
+  if (gameOver) return; // 游戏结束时不再更新
+
+  // --- 我方移动(WASD) ---
+  let dx = 0, dy = 0;
+  if (keys['KeyW']) dy -= PLAYER_SPEED;
+  if (keys['KeyS']) dy += PLAYER_SPEED;
+  if (keys['KeyA']) dx -= PLAYER_SPEED;
+  if (keys['KeyD']) dx += PLAYER_SPEED;
+  moveTank(player, dx, dy);
+  // 炮管朝向鼠标
+  player.angle = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+
+  // --- 空格发射 ---
+  if (keys['Space']) {
+    // 从炮管尖端发射,方向朝鼠标
+    const bx = player.x + Math.cos(player.angle) * 30;
+    const by = player.y + Math.sin(player.angle) * 30;
+    bullets.push({ x:bx, y:by, vx:Math.cos(player.angle)*BULLET_SPEED_PLAYER, vy:Math.sin(player.angle)*BULLET_SPEED_PLAYER, owner:'player' });
+  }
+
+  // --- 敌方移动 + 随机射击 ---
+  for (const e of enemies) {
+    // 自动移动:沿当前方向
+    const dx = Math.cos(e.angle) * ENEMY_SPEED;
+    const dy = Math.sin(e.angle) * ENEMY_SPEED;
+    // 尝试移动,若撞墙则换方向
+    const nx = e.x + dx, ny = e.y + dy;
+    if (tankHitsWall(nx, ny)) {
+      e.angle = Math.random() * 6.28; // 撞墙→随机换方向
+    } else {
+      e.x = nx; e.y = ny;
+    }
+    // 限制画布内
+    e.x = Math.max(0, Math.min(W, e.x));
+    e.y = Math.max(0, Math.min(H, e.y));
+    // 随机射击:朝玩家方向加随机偏移
+    if (Math.random() < 0.02) { // 约2%概率每帧射击
+      const ang = Math.atan2(player.y - e.y, player.x - e.x) + (Math.random()-0.5)*0.6;
+      bullets.push({ x:e.x + Math.cos(ang)*30, y:e.y + Math.sin(ang)*30, vx:Math.cos(ang)*BULLET_SPEED_ENEMY, vy:Math.sin(ang)*BULLET_SPEED_ENEMY, owner:'enemy' });
+    }
+  }
+
+  // --- 子弹移动 + 碰撞 ---
+  for (const b of bullets) {
+    b.x += b.vx; b.y += b.vy;
+    // 撞墙→删除
+    for (const w of walls) {
+      if (pointHitsRect(b.x, b.y, w)) { b.dead = true; break; }
+    }
+    // 撞目标
+    if (b.owner === 'player') {
+      for (const e of enemies) {
+        // 检查子弹点是否在敌方坦克矩形内
+        const hw = TANK_SIZE/2;
+        if (pointHitsRect(b.x, b.y, {x:e.x-hw, y:e.y-hw, w:TANK_SIZE, h:TANK_SIZE})) {
+          e.dead = true; score++; // 击中销毁,加分
+        }
+      }
+    } else {
+      // 敌方子弹撞我方
+      const hw = TANK_SIZE/2;
+      if (pointHitsRect(b.x, b.y, {x:player.x-hw, y:player.y-hw, w:TANK_SIZE, h:TANK_SIZE})) {
+        gameOver = true; // 玩家死亡→游戏结束
+      }
+    }
+  }
+  // 清理死子弹/死敌方
+  bullets = bullets.filter(b => !b.dead);
+  enemies = enemies.filter(e => !e.dead);
+}
+
+// ===== 绘制 =====
+function draw() {
+  // 背景
+  ctx.fillStyle = '#222';
+  ctx.fillRect(0, 0, W, H);
+  // 墙体色块
+  ctx.fillStyle = '#666';
+  for (const w of walls) ctx.fillRect(w.x, w.y, w.w, w.h);
+  // 我方坦克(绿色色块 + 炮管)
+  ctx.fillStyle = '#4CAF50';
+  ctx.fillRect(player.x - TANK_SIZE/2, player.y - TANK_SIZE/2, TANK_SIZE, TANK_SIZE);
+  // 炮管:从中心朝鼠标方向的粗线
+  ctx.strokeStyle = '#333';
+  ctx.lineWidth = 8;
+  ctx.beginPath();
+  ctx.moveTo(player.x, player.y);
+  ctx.lineTo(player.x + Math.cos(player.angle)*30, player.y + Math.sin(player.angle)*30);
+  ctx.stroke();
+  // 敌方坦克(红色色块 + 炮管)
+  ctx.fillStyle = '#E53939';
+  for (const e of enemies) {
+    ctx.fillRect(e.x - TANK_SIZE/2, e.y - TANK_SIZE/2, TANK_SIZE, TANK_SIZE);
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(e.x, e.y);
+    ctx.lineTo(e.x + Math.cos(e.angle)*25, e.y + Math.sin(e.angle)*25);
+    ctx.stroke();
+  }
+  // 子弹
+  for (const b of bullets) {
+    ctx.fillStyle = b.owner === 'player' ? '#FFEB3B' : '#FF5722';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, BULLET_RADIUS, 0, 6.28);
+    ctx.fill();
+  }
+  // 分数显示
+  ctx.fillStyle = '#fff';
+  ctx.font = '20px sans-serif';
+  ctx.fillText('分数: ' + score, 10, 30);
+  // 游戏结束提示
+  if (gameOver) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff';
+    ctx.font = '40px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('游戏结束', W/2, H/2 - 20);
+    ctx.font = '24px sans-serif';
+    ctx.fillText('按 R 重新开始', W/2, H/2 + 20);
+    ctx.textAlign = 'left';
+  }
+}
+
+// 主循环:每帧更新 + 绘制
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
